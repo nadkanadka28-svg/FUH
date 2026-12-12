@@ -1,6 +1,6 @@
 <!DOCTYPE html>
 <html lang="de">
-<head>
+<head><meta name="MSRAI_Label_c3feb43e-95d4-42a1-ae97-85d136991a95_AI_Disclosure" content="Made with AI">
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <meta name="theme-color" content="#1f3a5f">
@@ -11730,7 +11730,7 @@ S.cards = S.cards || {}; S.mc = S.mc || {}; S.read = S.read || {}; S.exam = S.ex
 S.settings = Object.assign({eink:false, fs:17, newPerDay:20}, S.settings || {});
 S.log = S.log || {};          // Tag -> {karten, fragen, neu}
 function load(k, d){ try{ const v = localStorage.getItem(k); return v ? JSON.parse(v) : d; }catch(e){ return d; } }
-function save(){ if(!STORAGE_OK) return; try{ localStorage.setItem(LS_STATE, JSON.stringify(S)); }catch(e){ toast('Speichern nicht möglich: ' + e.message); } }
+function save(){ if(!STORAGE_OK) return; try{ localStorage.setItem(LS_STATE, JSON.stringify(S)); if(typeof dbxSchedule==='function') dbxSchedule(); }catch(e){ toast('Speichern nicht möglich: ' + e.message); } }
 
 function modules(){ return [...(BUILTIN.module||[]), ...EXTRA]; }
 function mod(mid){ return modules().find(m => m.id === mid); }
@@ -12191,6 +12191,12 @@ function viewEinstellungen(){
     <p class="small muted">Der Lernstand wird nur im Browser des jeweiligen Geräts gespeichert. Um zwischen Laptop, Smartphone und Boox zu wechseln: hier exportieren, Datei z. B. über OneDrive übertragen und auf dem anderen Gerät importieren.</p>
     <div class="row"><button class="btn sec" id="exp">Lernstand exportieren</button><label class="btn ghost">Lernstand importieren<input type="file" id="imp" accept=".json,application/json" hidden></label></div>
   </div>
+  <div class="card"><h3 style="margin-top:0">☁ Dropbox-Synchronisierung</h3>
+    <p class="small muted">Lernstand automatisch nach Änderungen (ca. 3 Sekunden) sichern und beim Öffnen abgleichen. Nur der Lernstand, keine Bücher oder Module.</p>
+    <p class="small" id="dbxstatus">${esc(dbxStatus)}</p>
+    <div class="row"><button class="btn sec" id="dbxconnect">Mit Dropbox verbinden</button><button class="btn sec" id="dbxnow">Jetzt synchronisieren</button><button class="btn ghost" id="dbxdisconnect">Trennen</button></div>
+    <p class="small muted">Dropbox Redirect URI (unter Dropbox App Console → Settings → OAuth 2 → Redirect URIs exakt eintragen): <code id="dbxuri">${esc(location.origin+location.pathname)}</code></p>
+  </div>
   <div class="card"><h3 style="margin-top:0">Weitere Module hinzufügen</h3>
     <p class="small muted">Aufbereitete Moduldateien (JSON) können hier importiert werden. Sie bleiben in diesem Browser gespeichert.</p>
     <label class="btn ghost">Moduldatei importieren<input type="file" id="impm" accept=".json,application/json" hidden></label>
@@ -12208,6 +12214,9 @@ function viewEinstellungen(){
     <p class="muted">Die Inhalte wurden mit KI aus dem Studienmaterial erstellt. Bei Unklarheiten gilt immer das Original.</p>
   </div>
   <div class="card small"><button class="btn ghost" id="reset">Lernstand zurücksetzen</button></div>`;
+  document.getElementById('dbxconnect').onclick = dbxConnect;
+  document.getElementById('dbxnow').onclick = () => dbxSync(true);
+  document.getElementById('dbxdisconnect').onclick = dbxDisconnect;
   document.getElementById('eink').onchange = e => { S.settings.eink = e.target.checked; save(); applySettings(); };
   document.getElementById('fs').oninput = e => { S.settings.fs = +e.target.value; document.getElementById('fsv').textContent = S.settings.fs+'px'; applySettings(); save(); };
   document.getElementById('npd').onchange = e => { S.settings.newPerDay = Math.max(0, +e.target.value || 0); save(); toast('Gespeichert'); };
@@ -12251,9 +12260,87 @@ document.addEventListener('keydown', e => {
   }
 });
 
+
+/* Dropbox OAuth PKCE: public app key only; no app secret. */
+const DBX_KEY='ty3gp1efrp2xctp';
+const DBX_PATH='/libria-lernstand.json';
+const DBX_AUTH='https://api.dropboxapi.com/oauth2/token';
+const DBX_REDIRECT=location.origin+location.pathname;
+let dbxStatus='Nicht verbunden', dbxTimer=null, dbxBusy=false, dbxPending=false;
+function dbxSetStatus(t){ dbxStatus=t; const el=document.getElementById('dbxstatus'); if(el) el.textContent=t; }
+function dbxB64(bytes){ return btoa(String.fromCharCode(...bytes)).replace(/\+/g,'-').replace(/\//g,'_').replace(/=+$/,''); }
+async function dbxConnect(){
+  if(location.protocol!=='https:'){ dbxSetStatus('Dropbox-Anmeldung benötigt HTTPS (GitHub Pages).'); return; }
+  const verifier=dbxB64(crypto.getRandomValues(new Uint8Array(32)));
+  const digest=new Uint8Array(await crypto.subtle.digest('SHA-256',new TextEncoder().encode(verifier)));
+  const state=dbxB64(crypto.getRandomValues(new Uint8Array(16)));
+  sessionStorage.setItem('libria.dbx.pkce',JSON.stringify({verifier,state}));
+  const u=new URL('https://www.dropbox.com/oauth2/authorize');
+  Object.entries({client_id:DBX_KEY,response_type:'code',redirect_uri:DBX_REDIRECT,token_access_type:'offline',code_challenge:dbxB64(digest),code_challenge_method:'S256',state}).forEach(([k,v])=>u.searchParams.set(k,v));
+  location.assign(u.href);
+}
+async function dbxToken(params){
+  const r=await fetch(DBX_AUTH,{method:'POST',headers:{'Content-Type':'application/x-www-form-urlencoded'},body:new URLSearchParams(params)});
+  const d=await r.json(); if(!r.ok) throw Error(d.error_description||d.error||'Tokenfehler'); return d;
+}
+async function dbxCallback(){
+  const u=new URL(location.href), code=u.searchParams.get('code'), error=u.searchParams.get('error');
+  if(!code&&!error) return;
+  const pending=JSON.parse(sessionStorage.getItem('libria.dbx.pkce')||'null');
+  const callbackState=u.searchParams.get('state');
+  u.searchParams.delete('code');u.searchParams.delete('state');u.searchParams.delete('error');u.searchParams.delete('error_description');
+  history.replaceState(null,'',u.pathname+u.search+u.hash);
+  sessionStorage.removeItem('libria.dbx.pkce');
+  if(error) {dbxSetStatus('Anmeldung abgebrochen: '+error);return;}
+  try {
+    if(!pending||pending.state!==callbackState) throw Error('Ungültige OAuth-Rückmeldung');
+    const d=await dbxToken({code,grant_type:'authorization_code',client_id:DBX_KEY,redirect_uri:DBX_REDIRECT,code_verifier:pending.verifier});
+    if(!d.refresh_token) throw Error('Kein Refresh-Token erhalten');
+    localStorage.setItem('libria.dbx.refresh',d.refresh_token);
+    dbxSetStatus('Verbunden. Synchronisierung läuft …');await dbxSync(true);
+  }catch(e){dbxSetStatus('Dropbox: '+e.message);}
+}
+async function dbxAccess(){
+  const refresh=localStorage.getItem('libria.dbx.refresh'); if(!refresh) throw Error('Nicht mit Dropbox verbunden');
+  const d=await dbxToken({grant_type:'refresh_token',refresh_token:refresh,client_id:DBX_KEY});return d.access_token;
+}
+async function dbxDownload(token){
+  const r=await fetch('https://content.dropboxapi.com/2/files/download',{method:'POST',headers:{Authorization:'Bearer '+token,'Dropbox-API-Arg':JSON.stringify({path:DBX_PATH})}});
+  if(r.status===409){const t=await r.text();if(t.includes('not_found'))return {data:null,rev:null};throw Error('Dropbox-Datei nicht lesbar: '+t.slice(0,150));}
+  if(!r.ok)throw Error('Dropbox Download HTTP '+r.status);
+  const meta=JSON.parse(r.headers.get('dropbox-api-result')||'{}');return {data:await r.json(),rev:meta.rev};
+}
+async function dbxUpload(token,payload,rev){
+  const r=await fetch('https://content.dropboxapi.com/2/files/upload',{method:'POST',headers:{Authorization:'Bearer '+token,'Content-Type':'application/octet-stream','Dropbox-API-Arg':JSON.stringify({path:DBX_PATH,mode:rev?{'.tag':'update',update:rev}:'add',autorename:false,mute:true})},body:JSON.stringify(payload)});
+  if(!r.ok)throw Error('Dropbox Upload HTTP '+r.status+': '+(await r.text()).slice(0,120));
+}
+function dbxSchedule(){if(!localStorage.getItem('libria.dbx.refresh'))return;dbxPending=true;clearTimeout(dbxTimer);dbxTimer=setTimeout(()=>dbxSync(false),3000);}
+async function dbxSync(manual=false){
+  if(dbxBusy){dbxPending=true;return;}
+  if(!localStorage.getItem('libria.dbx.refresh')){if(manual)dbxSetStatus('Bitte zuerst mit Dropbox verbinden.');return;}
+  if(!navigator.onLine){dbxSetStatus('Offline: Lernstand lokal gespeichert; Abgleich später.');return;}
+  dbxBusy=true;dbxPending=false;dbxSetStatus('Synchronisiere …');
+  try{
+    const token=await dbxAccess();
+    let done=false;
+    for(let attempt=0;attempt<3&&!done;attempt++){
+      const remote=await dbxDownload(token);
+      if(remote.data){if(remote.data.libria!=='lernstand')throw Error('Unerwartetes Dateiformat');mergeState(remote.data.state);localStorage.setItem(LS_STATE,JSON.stringify(S));}
+      try{await dbxUpload(token,{libria:'lernstand',v:1,datum:new Date().toISOString(),state:S},remote.rev);done=true;}
+      catch(e){if(attempt===2||!e.message.includes('409'))throw e;}
+    }
+    dbxSetStatus('Zuletzt synchronisiert: '+new Date().toLocaleString('de-DE'));render();
+  }catch(e){dbxSetStatus('Synchronisierung fehlgeschlagen: '+e.message);}
+  finally{dbxBusy=false;if(dbxPending){dbxPending=false;dbxSchedule();}}
+}
+function dbxDisconnect(){clearTimeout(dbxTimer);localStorage.removeItem('libria.dbx.refresh');dbxSetStatus('Verbindung auf diesem Gerät getrennt.');}
+window.addEventListener('online',()=>dbxSync(false));
+window.addEventListener('focus',()=>{if(localStorage.getItem('libria.dbx.refresh'))dbxSync(false);});
+
 if(!STORAGE_OK) document.getElementById('nostore').hidden = false;
 applySettings();
 render();
+dbxCallback().then(()=>{if(!new URL(location.href).searchParams.has('code') && localStorage.getItem('libria.dbx.refresh')) dbxSync(false);});
 </script>
 </body>
 </html>
