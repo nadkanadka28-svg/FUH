@@ -1,7 +1,7 @@
 {
   "id": "./",
-  "name": "LIBRIA – Psychologie Lernapp",
-  "short_name": "LIBRIA",
+  "name": "FUH Lernapp",
+  "short_name": "FUH Lernapp",
   "description": "Lernkarten und Wiederholungen für Psychologie",
   "start_url": "./",
   "scope": "./",
