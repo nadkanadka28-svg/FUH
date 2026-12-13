@@ -13978,7 +13978,7 @@ async function dbxSync(manual=false){
       try{await dbxUpload(token,{libria:'lernstand',v:1,datum:new Date().toISOString(),state:S},remote.rev);done=true;}
       catch(e){if(attempt===2||!e.message.includes('409'))throw e;}
     }
-    dbxSetStatus('Zuletzt synchronisiert: '+new Date().toLocaleString('de-DE'));render();
+    dbxSetStatus('Zuletzt synchronisiert: '+new Date().toLocaleString('de-DE'));if(document.activeElement&&document.activeElement.closest&&document.activeElement.closest('input,textarea,select')&&document.activeElement.type!=='checkbox'){}else{const y=window.scrollY;render();window.scrollTo(0,y);}
   }catch(e){dbxSetStatus('Synchronisierung fehlgeschlagen: '+e.message);}
   finally{dbxBusy=false;if(dbxPending){dbxPending=false;dbxSchedule();}}
 }
